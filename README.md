@@ -7,7 +7,7 @@ Choose which link card the X post composer uses when your post contains multiple
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/).
-2. Open [the userscript](https://raw.githubusercontent.com/H4M4CHi-ttr/x-link-card-picker/main/x-link-card-picker.user.js) and confirm installation in Tampermonkey.
+2. Open [X Link Card Picker on Greasy Fork](https://greasyfork.org/en/scripts/610296) and confirm installation in Tampermonkey.
 3. Reload X if it is already open.
 
 ## Use

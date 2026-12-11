@@ -7,7 +7,7 @@ X の投稿に複数のリンクを入れたとき、どのリンクをカード
 ## インストール
 
 1. [Tampermonkey](https://www.tampermonkey.net/) をインストールします。
-2. [ユーザースクリプト](https://raw.githubusercontent.com/H4M4CHi-ttr/x-link-card-picker/main/x-link-card-picker.user.js)を開き、Tampermonkey でインストールを確定します。
+2. [Greasy Fork の掲載ページ](https://greasyfork.org/ja/scripts/610296)を開き、Tampermonkey でインストールを確定します。
 3. X を開いている場合は、ページを再読み込みします。
 
 ## 使い方
