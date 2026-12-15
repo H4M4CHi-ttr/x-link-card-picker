@@ -3,7 +3,7 @@
 // @name:en         X Link Card Picker
 // @name:ja         X リンクカード選択
 // @namespace       https://x.com/
-// @version         1.2.0
+// @version         1.2.1
 // @description     X の投稿で複数のリンクからカードに表示するリンクを選べます。
 // @description:en  Choose which link card appears when composing an X post with multiple links.
 // @description:ja  X の投稿で複数のリンクからカードに表示するリンクを選べます。
@@ -462,6 +462,27 @@ SOFTWARE.
     }
   }
 
+  // An explicit choice among loaded cards needs no typing delay. Only advance
+  // X's preview state if the URL set is unchanged and the hook is recognizable.
+  function advancePreview(record) {
+    const { wrapper, store, selector } = record;
+    const key = Object.keys(wrapper).find(name => name.startsWith('__reactFiber$'));
+    const owner = wrapper[key]?.return;
+    const urlsKey = store.select(selector);
+    if (owner?.memoizedState?.queue?.getSnapshot?.() !== urlsKey) return;
+    const links = new Set(urlsKey.split(' '));
+    for (let hook = owner.memoizedState; hook; hook = hook.next) {
+      const previous = hook.memoizedState;
+      if (typeof previous?.urlsKey !== 'string' || Object.keys(previous).length !== 1 ||
+          typeof hook.queue?.dispatch !== 'function') continue;
+      const before = new Set(previous.urlsKey.split(' '));
+      if (before.size === links.size && [...before].every(url => links.has(url))) {
+        hook.queue.dispatch({ urlsKey });
+      }
+      return;
+    }
+  }
+
   function selectModern(record, url) {
     const { store, selector, originalSelect } = record;
     const state = store.getState();
@@ -482,6 +503,7 @@ SOFTWARE.
     // React defers the preview. Advance the controls immediately for fast repeated clicks.
     updateChoice(record.toolbar, url);
     store.updateSlice('cardPreview', { ...state.cardPreview, shownCardUrl: url });
+    advancePreview(record);
     schedule();
   }
 
