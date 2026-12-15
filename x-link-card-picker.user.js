@@ -3,7 +3,7 @@
 // @name:en         X Link Card Picker
 // @name:ja         X リンクカード選択
 // @namespace       https://x.com/
-// @version         1.2.1
+// @version         1.3.0
 // @description     X の投稿で複数のリンクからカードに表示するリンクを選べます。
 // @description:en  Choose which link card appears when composing an X post with multiple links.
 // @description:ja  X の投稿で複数のリンクからカードに表示するリンクを選べます。
@@ -17,6 +17,9 @@
 // @sandbox         raw
 // @noframes
 // ==/UserScript==
+
+(() => {
+  'use strict';
 
 /*
 MIT License
@@ -42,11 +45,65 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-(() => {
-  'use strict';
+/**
+ * Create an inactive picker. Run in the page's main world after DOMContentLoaded.
+ * Each provider owns its own marker so disabling one cannot unregister another.
+ */
+function createLinkCardPicker({ provider = 'extension' } = {}) {
+  if (!['extension', 'userscript'].includes(provider)) throw new TypeError('Invalid provider');
+  const attribute = 'data-x-link-card-picker-provider';
+  const event = 'x-link-card-picker:providers-changed';
+  const marker = document.createElement('meta');
+  marker.setAttribute(attribute, provider);
+  const monitor = new MutationObserver(reconcile);
+  let stop;
+  let enabled = false;
+  let destroyed = false;
 
+  function reconcile() {
+    if (!enabled) return;
+    const external = document.documentElement.getAttribute(attribute) === 'extension';
+    const first = document.head.querySelector('meta[' + attribute + '="extension"]')
+      ?? document.head.querySelector('meta[' + attribute + '="userscript"]');
+    if (external || first !== marker) {
+      stop?.();
+      stop = undefined;
+    } else if (!stop && !document.querySelector('style[data-x-link-card-picker]')) {
+      stop = startPicker();
+    }
+  }
+
+  function enable() {
+    if (destroyed || enabled) return;
+    enabled = true;
+    monitor.observe(document.documentElement, { attributes: true, attributeFilter: [attribute] });
+    monitor.observe(document.head, { childList: true });
+    document.addEventListener(event, reconcile);
+    document.head.append(marker);
+    document.dispatchEvent(new Event(event));
+  }
+
+  function disable() {
+    if (!enabled) return;
+    enabled = false;
+    monitor.disconnect();
+    document.removeEventListener(event, reconcile);
+    stop?.();
+    stop = undefined;
+    marker.remove();
+    document.dispatchEvent(new Event(event));
+  }
+
+  function destroy() {
+    destroyed = true;
+    disable();
+  }
+
+  return { enable, disable, destroy, get active() { return Boolean(stop); } };
+}
+
+function startPicker() {
   const toolbarClass = 'x-link-card-picker';
-  if (document.querySelector('style[data-x-link-card-picker]')) return;
   const japanese = document.documentElement.lang.toLowerCase().startsWith('ja');
   const labels = japanese
     ? { card: 'リンクカード', prev: '前のリンクカード', next: '次のリンクカード' }
@@ -198,15 +255,14 @@ SOFTWARE.
   document.head.append(style);
 
   const records = new Map();
-  const subscribed = new WeakSet();
-  let scheduled = false;
+  let stopped = false;
+  let frame = null;
   let nextId = 0;
 
   function schedule() {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(() => {
-      scheduled = false;
+    if (stopped || frame !== null) return;
+    frame = requestAnimationFrame(() => {
+      frame = null;
       refresh();
     });
   }
@@ -264,7 +320,7 @@ SOFTWARE.
   }
 
   function selectUrl(record, url) {
-    if (record.preview.props.isCardPreviewTombstoned || !readOptions(record).some(option => option.url === url)) return;
+    if (stopped || record.preview.props.isCardPreviewTombstoned || !readOptions(record).some(option => option.url === url)) return;
     record.selection = url;
     writeCardUrl(record, url);
     schedule();
@@ -484,6 +540,7 @@ SOFTWARE.
   }
 
   function selectModern(record, url) {
+    if (stopped) return;
     const { store, selector, originalSelect } = record;
     const state = store.getState();
     if (state.cardPreview.dismissed || !record.wrapper.isConnected ||
@@ -507,7 +564,7 @@ SOFTWARE.
     schedule();
   }
 
-  function releaseModern(record) {
+  function releaseModern(record, handoff = false) {
     const { store, originalSelect, select, selection } = record;
     record.unsubscribe();
     for (const subscription of record.watches.values()) subscription.dispose();
@@ -515,7 +572,7 @@ SOFTWARE.
     modernPickers.delete(store);
     dropToolbar(record);
     const preview = store.getState().cardPreview;
-    if (selection && preview?.shownCardUrl === selection && !modernUrls(record).includes(selection)) {
+    if (!handoff && selection && preview?.shownCardUrl === selection && !modernUrls(record).includes(selection)) {
       store.updateSlice('cardPreview', { ...preview, shownCardUrl: null });
     }
   }
@@ -548,7 +605,13 @@ SOFTWARE.
       const shown = store.getState().cardPreview.shownCardUrl;
       const active = options.find(option => option.url === shown);
       if (!active || options.length < 2) dropToolbar(record);
-      else showToolbar(record, wrapper, options, active, url => selectModern(record, url));
+      else {
+        showToolbar(record, wrapper, options, active, url => selectModern(record, url));
+        // Keep a non-default preview chosen by the previous provider.
+        if (!record.select && shown !== urls[0] && located.renderedUrls[0] === shown) {
+          selectModern(record, shown);
+        }
+      }
     }
     for (const record of modernPickers.values()) {
       if (visible.has(record.store)) continue;
@@ -562,6 +625,17 @@ SOFTWARE.
       }
       releaseModern(record);
     }
+  }
+
+  function releaseClassic(record) {
+    const { preview, getCards, override } = record;
+    record.unsubscribe();
+    dropToolbar(record);
+    if (preview._getCards === override) {
+      if (record.ownMethod) preview._getCards = getCards;
+      else delete preview._getCards;
+    }
+    records.delete(preview);
   }
 
   function refresh() {
@@ -578,8 +652,12 @@ SOFTWARE.
       if (!record && options.length < 2) continue;
       if (!record) {
         const getCards = preview._getCards;
-        record = { ...located, getCards, selection: undefined, toolbar: undefined };
-        preview._getCards = function () {
+        const selection = readDraft(located)?.cardUrl;
+        record = {
+          ...located, getCards, selection, ownMethod: Object.hasOwn(preview, '_getCards'),
+          unsubscribe: store.subscribe(schedule)
+        };
+        record.override = function () {
           // X renders its default URL even when the composer has a different cardUrl.
           const requested = readDraft(record)?.cardUrl;
           if (record.selection && requested === record.selection) {
@@ -588,11 +666,9 @@ SOFTWARE.
           }
           return getCards.call(this);
         };
+        preview._getCards = record.override;
         records.set(preview, record);
-        if (!subscribed.has(store)) {
-          subscribed.add(store);
-          store.subscribe(schedule);
-        }
+        if (selection && options.some(option => option.url === selection)) preview.forceUpdate();
       }
 
       if (record.selection && (options.length < 2 || !options.some(option => option.url === record.selection))) {
@@ -606,12 +682,23 @@ SOFTWARE.
 
     for (const [preview, record] of records) {
       if (visible.has(preview)) continue;
-      dropToolbar(record);
-      preview._getCards = record.getCards;
-      records.delete(preview);
+      releaseClassic(record);
     }
   }
 
-  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, characterData: true });
-  schedule();
+  const observer = new MutationObserver(schedule);
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  refresh();
+
+  return () => {
+    stopped = true;
+    observer.disconnect();
+    if (frame !== null) cancelAnimationFrame(frame);
+    for (const record of modernPickers.values()) releaseModern(record, true);
+    for (const record of records.values()) releaseClassic(record);
+    style.remove();
+  };
+}
+
+createLinkCardPicker({ provider: 'userscript' }).enable();
 })();
