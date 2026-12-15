@@ -3,7 +3,7 @@
 // @name:en         X Link Card Picker
 // @name:ja         X リンクカード選択
 // @namespace       https://x.com/
-// @version         1.1.1
+// @version         1.2.0
 // @description     X の投稿で複数のリンクからカードに表示するリンクを選べます。
 // @description:en  Choose which link card appears when composing an X post with multiple links.
 // @description:ja  X の投稿で複数のリンクからカードに表示するリンクを選べます。
@@ -270,7 +270,7 @@ SOFTWARE.
     schedule();
   }
 
-  function makeToolbar(record) {
+  function makeToolbar(onSelect) {
     const element = document.createElement('div');
     element.className = toolbarClass;
     element.setAttribute('role', 'group');
@@ -309,7 +309,7 @@ SOFTWARE.
       control.addEventListener('click', () => {
         const size = select.options.length;
         const option = select.options[(select.selectedIndex + step + size) % size];
-        if (option) selectUrl(record, option.value);
+        if (option) onSelect(option.value);
       });
       return control;
     }
@@ -319,7 +319,7 @@ SOFTWARE.
     meta.append(label, counter);
     choice.append(meta, title, arrow('down'), select);
     navigation.append(button('previous', labels.prev, -1), button('next', labels.next, 1));
-    select.addEventListener('change', () => selectUrl(record, select.value));
+    select.addEventListener('change', () => onSelect(select.value));
     element.append(choice, navigation);
     return { element, select, counter, title, signature: '' };
   }
@@ -341,12 +341,27 @@ SOFTWARE.
     record.toolbar = undefined;
   }
 
-  function showToolbar(record, card, options) {
-    const toolbar = record.toolbar ??= makeToolbar(record);
+  function showClassicToolbar(record, card, options) {
     const native = record.preview.props;
     const active = options.find(option => option.url === readDraft(record)?.cardUrl)
       ?? options.find(option => option.url === native.card?.url || option.unifiedCard && option.unifiedCard === native.legacyAndUnifiedCard?.unifiedCard)
       ?? options.at(-1);
+    showToolbar(record, card.parentElement, options, active, url => selectUrl(record, url));
+  }
+
+  function updateChoice(toolbar, url) {
+    const { select, counter, title } = toolbar;
+    if (select.value !== url) select.value = url;
+    const option = select.selectedOptions[0];
+    if (!option) return;
+    const count = (select.selectedIndex + 1) + ' / ' + select.options.length;
+    if (counter.value !== count) counter.value = count;
+    if (select.title !== url) select.title = url;
+    if (title.textContent !== option.text) title.textContent = option.text;
+  }
+
+  function showToolbar(record, wrapper, options, active, onSelect) {
+    const toolbar = record.toolbar ??= makeToolbar(onSelect);
     const signature = JSON.stringify(options.map(({ url, label }) => [url, label]));
     if (signature !== toolbar.signature) {
       toolbar.select.replaceChildren(...options.map(option => {
@@ -356,20 +371,179 @@ SOFTWARE.
       }));
       toolbar.signature = signature;
     }
-    if (toolbar.select.value !== active.url) toolbar.select.value = active.url;
-    const count = (toolbar.select.selectedIndex + 1) + ' / ' + options.length;
-    if (toolbar.counter.value !== count) toolbar.counter.value = count;
-    toolbar.select.title = active.url;
-    if (toolbar.title.textContent !== active.label) toolbar.title.textContent = active.label;
+    updateChoice(toolbar, active.url);
 
-    const wrapper = card.parentElement;
     if (wrapper && wrapper.previousElementSibling !== toolbar.element) {
       toolbar.element.dataset.theme = composerTheme(wrapper);
       wrapper.before(toolbar.element);
     }
   }
 
+  // x-web stores the displayed URL in cardPreview. Its composer derives the
+  // preview order separately from the editor text using a React store selector.
+  const modernPickers = new Map();
+
+  function findModernComposer(wrapper) {
+    const key = Object.keys(wrapper).find(name => name.startsWith('__reactFiber$'));
+    const host = wrapper[key];
+    for (const node of [host, host?.alternate]) {
+      const owner = node?.return;
+      const snapshot = owner?.memoizedState?.queue;
+      if (typeof snapshot?.value !== 'string' || !snapshot.value.includes(' ')) continue;
+      const rows = owner.updateQueue?.memoCache?.data;
+      const binding = rows?.find(row => row.includes(snapshot.getSnapshot));
+      if (!binding || typeof snapshot.getSnapshot !== 'function') continue;
+
+      // The compiler caches [selector, store, getSnapshot] together.
+      const index = binding.indexOf(snapshot.getSnapshot);
+      const store = binding[index - 1];
+      const selector = binding[index - 2];
+      if (typeof selector !== 'function' || typeof store?.getState !== 'function' ||
+          typeof store.updateSlice !== 'function' ||
+          typeof store?.select !== 'function' || typeof store?.subscribe !== 'function') continue;
+      const state = store.getState();
+      if (!state.cardPreview || state.cardPreview.dismissed || typeof state.text !== 'string') continue;
+
+      // Use this composer's own loaded query, so X controls card support and caching.
+      let renderedUrls;
+      for (let child = node.child; child; child = child.child) {
+        if (Array.isArray(child.memoizedProps?.urls)) renderedUrls ??= child.memoizedProps.urls;
+        const query = child.memoizedProps?.queryRef;
+        if (query?.name !== 'composerCardPreviewQuery' || !renderedUrls) continue;
+        for (let hook = child.memoizedState; hook; hook = hook.next) {
+          const relay = hook.memoizedState?.snapshot?.selector;
+          const request = relay?.owner?.node;
+          if (request?.params?.name !== query.name) continue;
+          const cacheRow = child.return.updateQueue?.memoCache?.data?.find(row => row.includes(request));
+          const cache = cacheRow?.find(item => typeof item?.preload === 'function');
+          if (cache && query.environment?.lookup && query.environment.subscribe) {
+            return { store, selector, relay, request, cache, environment: query.environment, renderedUrls };
+          }
+        }
+      }
+    }
+  }
+
+  function modernUrls(record) {
+    const raw = record.originalSelect.call(record.store, record.selector);
+    if (typeof raw !== 'string') return [];
+    return [...new Set(raw.split(' ').filter(url => /^https?:\/\//i.test(url)))];
+  }
+
+  function modernOptions(record, urls = modernUrls(record)) {
+    const { environment, relay } = record;
+    return urls.flatMap(url => {
+      const result = environment.lookup({ ...relay, variables: { ...relay.variables, url } });
+      const card = result.data?.card_by_card_uri?.url_card_preview?.card;
+      if (!card || result.data.jetfuel_attachment_composer) return [];
+      return [{ url, label: card.title || card.displayUrl || url }];
+    });
+  }
+
+  function watchCards(record, urls) {
+    const { relay, environment, cache, request } = record;
+    for (const [url, subscription] of record.watches) {
+      if (urls.includes(url)) continue;
+      subscription.dispose();
+      record.watches.delete(url);
+    }
+    for (const url of urls) {
+      if (record.watches.has(url)) continue;
+      const variables = { ...relay.variables, url };
+      const snapshot = environment.lookup({ ...relay, variables });
+      record.watches.set(url, environment.subscribe(snapshot, schedule));
+      if (!snapshot.isMissingData) continue;
+      try {
+        cache.preload(request, variables, { fetchKey: 0, fetchPolicy: 'store-or-network' });
+      } catch {
+        // An unavailable card should not block the other candidates.
+        continue;
+      }
+    }
+  }
+
+  function selectModern(record, url) {
+    const { store, selector, originalSelect } = record;
+    const state = store.getState();
+    if (state.cardPreview.dismissed || !record.wrapper.isConnected ||
+        !modernOptions(record).some(item => item.url === url)) return;
+    if (!record.select) {
+      if (store.select !== originalSelect) return;
+      record.select = function (key) {
+        const value = originalSelect.call(this, key);
+        if (key !== selector || !record.selection) return value;
+        const list = value.split(' ');
+        if (!list.includes(record.selection)) return value;
+        return [record.selection, ...list.filter(link => link !== record.selection)].join(' ');
+      };
+      store.select = record.select;
+    }
+    record.selection = url;
+    // React defers the preview. Advance the controls immediately for fast repeated clicks.
+    updateChoice(record.toolbar, url);
+    store.updateSlice('cardPreview', { ...state.cardPreview, shownCardUrl: url });
+    schedule();
+  }
+
+  function releaseModern(record) {
+    const { store, originalSelect, select, selection } = record;
+    record.unsubscribe();
+    for (const subscription of record.watches.values()) subscription.dispose();
+    if (select && store.select === select) store.select = originalSelect;
+    modernPickers.delete(store);
+    dropToolbar(record);
+    const preview = store.getState().cardPreview;
+    if (selection && preview?.shownCardUrl === selection && !modernUrls(record).includes(selection)) {
+      store.updateSlice('cardPreview', { ...preview, shownCardUrl: null });
+    }
+  }
+
+  function refreshModern() {
+    const visible = new Set();
+    for (const wrapper of document.querySelectorAll('form [class~="empty:hidden"]')) {
+      const located = findModernComposer(wrapper);
+      if (!located) continue;
+      const { store } = located;
+      let record = modernPickers.get(store);
+      if (!record) {
+        record = {
+          ...located, wrapper, editor: wrapper.parentElement.querySelector('textarea'),
+          originalSelect: store.select, watches: new Map(),
+          unsubscribe: store.subscribe(schedule)
+        };
+        modernPickers.set(store, record);
+      }
+      record.wrapper = wrapper;
+      const urls = modernUrls(record);
+      if (urls.length < 2) continue;
+      visible.add(store);
+      if (record.selection && !urls.includes(record.selection)) {
+        record.selection = undefined;
+      }
+      // Wait for X's debounced parser before asking for previews of additional URLs.
+      if (urls.every(url => located.renderedUrls.includes(url))) watchCards(record, urls);
+      const options = modernOptions(record, urls);
+      const shown = store.getState().cardPreview.shownCardUrl;
+      const active = options.find(option => option.url === shown);
+      if (!active || options.length < 2) dropToolbar(record);
+      else showToolbar(record, wrapper, options, active, url => selectModern(record, url));
+    }
+    for (const record of modernPickers.values()) {
+      if (visible.has(record.store)) continue;
+      const { store, selection } = record;
+      const urls = modernUrls(record);
+      // X temporarily removes the preview while it debounces an edit to another link.
+      if (selection && !store.abortSignal?.aborted && !store.getState().cardPreview?.dismissed &&
+          record.editor?.isConnected && urls.length > 1 && urls.includes(selection)) {
+        dropToolbar(record);
+        continue;
+      }
+      releaseModern(record);
+    }
+  }
+
   function refresh() {
+    refreshModern();
     const visible = new Set();
     for (const card of document.querySelectorAll('[data-testid="card.wrapper"]')) {
       const located = locateComposer(card);
@@ -405,7 +579,7 @@ SOFTWARE.
         if (clear) writeCardUrl(record, undefined);
       }
       if (options.length < 2) dropToolbar(record);
-      else showToolbar(record, card, options);
+      else showClassicToolbar(record, card, options);
     }
 
     for (const [preview, record] of records) {
